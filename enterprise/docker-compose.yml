@@ -1,0 +1,165 @@
+version: '3.8'
+
+# yuleCommunity Enterprise Edition
+# 企业版 Docker Compose 配置
+
+services:
+  # 主应用服务
+  app:
+    build:
+      context: ..
+      dockerfile: enterprise/Dockerfile
+    container_name: yulecommunity-app
+    restart: always
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=3000
+      - JWT_SECRET=${JWT_SECRET}
+      - MONGODB_URI=${MONGODB_URI:-mongodb://mongo:27017/yulecommunity}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - ENTERPRISE_EDITION=true
+      - ENTERPRISE_MAX_USERS=${ENTERPRISE_MAX_USERS:-1000}
+      - ENTERPRISE_MAX_ORGS=${ENTERPRISE_MAX_ORGS:-10}
+      - ENTERPRISE_MAX_TEAMS=${ENTERPRISE_MAX_TEAMS:-100}
+      - ENTERPRISE_MAX_PROJECTS=${ENTERPRISE_MAX_PROJECTS:-500}
+      - AUDIT_LOG_LEVEL=${AUDIT_LOG_LEVEL:-info}
+      - AUDIT_RETENTION_DAYS=${AUDIT_RETENTION_DAYS:-365}
+      - LICENSE_PUBLIC_KEY=${LICENSE_PUBLIC_KEY}
+      - LDAP_URL=${LDAP_URL}
+      - LDAP_BIND_DN=${LDAP_BIND_DN}
+      - LDAP_BIND_PASSWORD=${LDAP_BIND_PASSWORD}
+      - AD_ENABLED=${AD_ENABLED}
+      - AD_URL=${AD_URL}
+      - REQUIRE_MFA=${REQUIRE_MFA:-false}
+      - SESSION_TIMEOUT=${SESSION_TIMEOUT:-28800}
+    env_file:
+      - ../.env
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../uploads:/app/uploads
+      - ../logs:/app/logs
+    networks:
+      - yulecommunity-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # MongoDB 数据库
+  mongo:
+    image: mongo:6.0
+    container_name: yulecommunity-mongo
+    restart: always
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+      - ../backups:/backups
+      - ./mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      MONGO_INITDB_DATABASE: yulecommunity
+    networks:
+      - yulecommunity-network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+
+  # Redis 缓存
+  redis:
+    image: redis:7-alpine
+    container_name: yulecommunity-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - yulecommunity-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Nginx 反向代理
+  nginx:
+    image: nginx:alpine
+    container_name: yulecommunity-nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../ssl:/etc/nginx/ssl:ro
+      - ../logs/nginx:/var/log/nginx
+    depends_on:
+      - app
+    networks:
+      - yulecommunity-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # 审计日志收集（可选）
+  audit-collector:
+    image: fluent/fluent-bit:latest
+    container_name: yulecommunity-audit
+    restart: always
+    volumes:
+      - ../logs:/var/log/yulecommunity:ro
+      - ./fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+    depends_on:
+      - app
+    networks:
+      - yulecommunity-network
+    profiles:
+      - audit
+
+volumes:
+  mongo-data:
+    driver: local
+  redis-data:
+    driver: local
+
+networks:
+  yulecommunity-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
